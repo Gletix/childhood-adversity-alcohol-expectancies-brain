@@ -1,0 +1,375 @@
+---
+title: "01 - ELA+ Baseline Score Construction"
+author: "Dhatsayini Rattambige"
+date: "2026-04-01"
+output:
+  html_document: default
+  word_document: default
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+## Overview
+
+This script constructs ELA+ (Early Life Adversity Plus) composite scores at baseline
+from the ABCD Study dataset. The ELA+ domains follow Breslin et al. (2025).
+
+Each domain is scored as binary (0 = absent, 1 = present). The total ELA+ score
+is the sum of all domains present for each participant.
+
+**Run this script first.** It produces `ela_analysis_ready.csv`, which is required
+by all subsequent scripts.
+
+## Script order
+
+1. `01_bs_setup.Rmd` <- YOU ARE HERE  
+2. `02_covariates.Rmd`  
+3. `03_smri.Rmd`  
+4. `04_expectancies.Rmd`  
+5. `05_analysis.Rmd`  
+6. `06_med_mod.Rmd`  
+
+---
+
+```{r load-packages}
+library(dplyr)
+library(tidyr)
+library(readr)
+library(ggplot2)
+library(scales)
+```
+
+```{r load-data}
+# -----------------------------------------------------------------------------
+# DATA LOADING
+#
+# Set the path below to the location of your ABCD data files.
+# The script expects two files:
+#   - ela_in_abcd.rds  : ABCD data already filtered to ELA-relevant variables
+#   - mh_py_le_bs.csv  : Mental health and life events at baseline
+#
+# ABCD data access: https://nda.nih.gov/abcd
+# -----------------------------------------------------------------------------
+
+data_path <- "PATH/TO/YOUR/ABCD/DATA"   # <-- update this before running
+
+ela_in_abcd  <- readRDS(file.path(data_path, "ela_in_abcd.rds"))
+mh_py_le_bs  <- read.csv(file.path(data_path, "mh_py_le_bs.csv"))
+
+# Subset to baseline timepoint
+ela_in_abcd_bs <- ela_in_abcd[ela_in_abcd$eventname == "baseline_year_1_arm_1", ]
+
+# Select only the variables needed for ELA+ scoring
+ela_in_abcd_bs <- ela_in_abcd_bs[c(
+  "src_subject_id", "eventname",
+  # Physical abuse items
+  "ksads_ptsd_raw_761_p", "ksads_ptsd_raw_762_p", "ksads_ptsd_raw_763_p",
+  "ksads_ptsd_raw_764_p", "ksads_ptsd_raw_765_p",
+  # Sexual abuse items
+  "ksads_ptsd_raw_767_p", "ksads_ptsd_raw_768_p", "ksads_ptsd_raw_769_p",
+  # Emotional abuse
+  "fes_youth_q5",
+  # Physical neglect items
+  "demo_fam_exp1_v2", "demo_fam_exp6_v2", "demo_fam_exp7_v2",
+  # Emotional neglect
+  "crpbi_y_ss_parent_ace",
+  # Family demographics (divorce, substance use, mental illness etc.)
+  "demo_fam_exp2_v2", "demo_fam_exp3_v2", "demo_fam_exp4_v2",
+  "demo_fam_exp5_v2",
+  # Parental mental illness
+  "asr_scr_totprob_t", "asr_q06_p", "asr_q06_p_ace", "asr_scr_totprob_t_ace",
+  "famhx_ss_momdad_ma_p", "famhx_ss_momdad_alc_p", "famhx_ss_momdad_dg_p",
+  "famhx_ss_momdad_dprs_p", "famhx_ss_momdad_hspd_p",
+  "famhx_ss_momdad_scd_p", "famhx_ss_momdad_vs_p",
+  # Domestic violence
+  "ksads_ptsd_raw_766_p",
+  # Neighbourhood safety and resources
+  "nbh_crime_y_ela", "neighborhood2r_p_ela", "neighborhood3r_p_ela"
+)]
+
+# Add life events data
+ela_in_abcd_bs <- left_join(ela_in_abcd_bs, mh_py_le_bs, by = "src_subject_id")
+
+# Create separate dataframes for other timepoints (for reference)
+ela_in_abcd_yr1 <- ela_in_abcd[ela_in_abcd$eventname == "1_year_follow_up_y_arm_1", ]
+ela_in_abcd_yr2 <- ela_in_abcd[ela_in_abcd$eventname == "2_year_follow_up_y_arm_1", ]
+ela_in_abcd_yr3 <- ela_in_abcd[ela_in_abcd$eventname == "3_year_follow_up_y_arm_1", ]
+ela_in_abcd_yr4 <- ela_in_abcd[ela_in_abcd$eventname == "4_year_follow_up_y_arm_1", ]
+
+cat("Data loaded. Baseline n =", nrow(ela_in_abcd_bs), "\n")
+```
+
+```{r helper-function}
+# -----------------------------------------------------------------------------
+# HELPER FUNCTION: sum_score
+#
+# Sums items across a row as long as at least one value is not NA.
+# Returns NA only if ALL values in the row are NA.
+# This preserves partial data rather than losing the whole row.
+# -----------------------------------------------------------------------------
+
+sum_score <- function(x) {
+  if (all(is.na(x))) {
+    return(NA)
+  } else {
+    return(sum(x, na.rm = TRUE))
+  }
+}
+```
+
+```{r ela-plus-baseline}
+# -----------------------------------------------------------------------------
+# ELA+ DOMAIN SCORING AT BASELINE
+#
+# Each domain is scored binary: 0 = not present, 1 = present.
+# For domains with multiple items, endorsing any item = 1.
+# Domain definitions follow Breslin et al. (2025).
+# -----------------------------------------------------------------------------
+
+# Physical abuse
+# Items: shot/stabbed/beaten by non-family member; beaten by adult in home;
+#        threatened to be killed by family or non-family member
+abuse_phy_items <- c("ksads_ptsd_raw_761_p", "ksads_ptsd_raw_762_p",
+                     "ksads_ptsd_raw_763_p", "ksads_ptsd_raw_764_p",
+                     "ksads_ptsd_raw_765_p")
+ela_in_abcd_bs$abuse_phy_sum <- apply(ela_in_abcd_bs[abuse_phy_items], 1, sum_score)
+ela_in_abcd_bs$abuse_phy_bs  <- ifelse(ela_in_abcd_bs$abuse_phy_sum == 0, 0, 1)
+
+# Sexual abuse
+# Items: sexual abuse by adult in home; by adult outside family; by a peer
+abuse_sex_items <- c("ksads_ptsd_raw_767_p", "ksads_ptsd_raw_768_p",
+                     "ksads_ptsd_raw_769_p")
+ela_in_abcd_bs$abuse_sex_sum <- apply(ela_in_abcd_bs[abuse_sex_items], 1, sum_score)
+ela_in_abcd_bs$abuse_sex_bs  <- ifelse(ela_in_abcd_bs$abuse_sex_sum == 0, 0, 1)
+
+# Emotional abuse
+# Item: family members often criticise each other (youth report)
+ela_in_abcd_bs$abuse_emo_bs <- ela_in_abcd_bs$fes_youth_q5
+
+# Physical neglect
+# Items: could not afford food; could not afford doctor; could not afford dentist
+neglect_phy_items <- c("demo_fam_exp1_v2", "demo_fam_exp6_v2", "demo_fam_exp7_v2")
+ela_in_abcd_bs$neglect_phy_sum <- apply(ela_in_abcd_bs[neglect_phy_items], 1, sum_score)
+ela_in_abcd_bs$neglect_phy_bs  <- ifelse(ela_in_abcd_bs$neglect_phy_sum == 0, 0, 1)
+
+# Emotional neglect
+# Item: CRPBI mean parent score (primary caregiver; recoded previously)
+ela_in_abcd_bs$neglect_emo_bs <- ela_in_abcd_bs$crpbi_y_ss_parent_ace
+
+# Parental divorce / separation
+# Items: parents separated or divorced (youth and parent report)
+divorce_items <- c("ple_separ_p_bs", "ple_separ_y_bs")
+ela_in_abcd_bs$divorce_bs_sum <- apply(ela_in_abcd_bs[divorce_items], 1, sum_score)
+ela_in_abcd_bs$divorce_bs     <- ifelse(ela_in_abcd_bs$divorce_bs_sum == 0, 0, 1)
+
+# Domestic violence
+# Item: witnessed adults in home push, shove, or hit one another
+ela_in_abcd_bs$violence_bs <- ela_in_abcd_bs$ksads_ptsd_raw_766_p
+
+# Parental mental illness
+# Items: family member had mental/emotional problem (youth and parent);
+#        ASR total problems; family history of depression, suicide, mania,
+#        psychosis, hospitalisation
+mi_items <- c("ple_mh_p_bs", "ple_mh_y_bs", "asr_scr_totprob_t_ace",
+              "famhx_ss_momdad_dprs_p", "famhx_ss_momdad_scd_p",
+              "famhx_ss_momdad_ma_p", "famhx_ss_momdad_vs_p",
+              "famhx_ss_momdad_hspd_p")
+ela_in_abcd_bs$mi_sum <- apply(ela_in_abcd_bs[mi_items], 1, sum_score)
+ela_in_abcd_bs$mi_bs  <- ifelse(ela_in_abcd_bs$mi_sum == 0, 0, 1)
+
+# Parental incarceration
+# Items: family member arrested; parent got in trouble with law; parent went to jail
+#        (both youth and parent report)
+incar_items <- c("ple_arrest_p_bs", "ple_arrest_y_bs",
+                 "ple_law_p_bs", "ple_law_y_bs",
+                 "ple_jail_p_bs", "ple_jail_y_bs")
+ela_in_abcd_bs$incar_sum <- apply(ela_in_abcd_bs[incar_items], 1, sum_score)
+ela_in_abcd_bs$incar_bs  <- ifelse(ela_in_abcd_bs$incar_sum == 0, 0, 1)
+
+# Parental substance use
+# Items: family member had drug/alcohol problem (youth and parent report)
+su_items <- c("ple_sud_p_bs", "ple_sud_y_bs",
+              "famhx_ss_momdad_alc_p", "famhx_ss_momdad_dg_p")
+ela_in_abcd_bs$su_sum <- apply(ela_in_abcd_bs[su_items], 1, sum_score)
+ela_in_abcd_bs$su_bs  <- ifelse(ela_in_abcd_bs$su_sum == 0, 0, 1)
+
+# Community violence exposure
+# Item: neighbourhood crime indicator
+ela_in_abcd_bs$exposure_bs <- ela_in_abcd_bs$nbh_crime_y_ela
+
+# Safety concerns
+# Item: neighbourhood safety rating
+ela_in_abcd_bs$safety_bs <- ela_in_abcd_bs$neighborhood2r_p_ela
+
+# Resource scarcity
+# Item: neighbourhood resource availability
+ela_in_abcd_bs$resources_bs <- ela_in_abcd_bs$neighborhood3r_p_ela
+```
+
+```{r compute-ela-plus-total}
+# -----------------------------------------------------------------------------
+# ELA+ TOTAL SCORE
+# Sum of all 13 domain scores (0-13)
+# -----------------------------------------------------------------------------
+
+ela_domain_items <- c("abuse_phy_bs", "abuse_sex_bs", "abuse_emo_bs",
+                      "neglect_phy_bs", "neglect_emo_bs", "divorce_bs",
+                      "violence_bs", "mi_bs", "incar_bs", "su_bs",
+                      "exposure_bs", "safety_bs", "resources_bs")
+
+ela_in_abcd_bs$ela_plus_bs <- apply(ela_in_abcd_bs[ela_domain_items], 1, sum_score)
+
+cat("ELA+ score distribution:\n")
+print(table(ela_in_abcd_bs$ela_plus_bs, useNA = "ifany"))
+```
+
+```{r prepare-output}
+# -----------------------------------------------------------------------------
+# PREPARE BASELINE OUTPUT DATASET
+# Retain only participant ID, ELA+ total, and domain scores.
+# Rename columns to remove the "_bs" suffix for consistency across timepoints.
+# -----------------------------------------------------------------------------
+
+bs_scores <- ela_in_abcd_bs[c(
+  "src_subject_id", "ela_plus_bs",
+  "abuse_phy_bs", "abuse_sex_bs", "abuse_emo_bs",
+  "neglect_phy_bs", "neglect_emo_bs",
+  "divorce_bs", "violence_bs", "mi_bs",
+  "incar_bs", "su_bs", "exposure_bs", "safety_bs", "resources_bs"
+)]
+
+# Add placeholder for family separation (not available at baseline)
+bs_scores$fam_sep   <- NA
+bs_scores$eventname <- "baseline_year_1_arm_1"
+
+# Rename to standard format
+lookup <- c(
+  ela_plus     = "ela_plus_bs",
+  abuse_phy    = "abuse_phy_bs",
+  abuse_sex    = "abuse_sex_bs",
+  abuse_emo    = "abuse_emo_bs",
+  neglect_phy  = "neglect_phy_bs",
+  neglect_emo  = "neglect_emo_bs",
+  divorce      = "divorce_bs",
+  violence     = "violence_bs",
+  mental       = "mi_bs",
+  incar        = "incar_bs",
+  sud          = "su_bs",
+  exposure     = "exposure_bs",
+  safety       = "safety_bs",
+  resources    = "resources_bs"
+)
+
+bs_scores <- dplyr::rename(bs_scores, all_of(lookup))
+
+cat("Baseline ELA+ scores ready. n =", nrow(bs_scores), "\n")
+print(table(bs_scores$ela_plus, useNA = "ifany"))
+```
+
+```{r create-adversity-categories}
+# -----------------------------------------------------------------------------
+# CREATE CATEGORICAL AND INDIVIDUAL ADVERSITY VARIABLES
+# Used in regression and SEM models in later scripts.
+#
+# adversity_category:
+#   0 = no adversity
+#   1 = single adversity type
+#   2 = multiple adversity types (2 or more)
+# -----------------------------------------------------------------------------
+
+ela_analysis <- bs_scores %>%
+  mutate(
+    num_adversities = abuse_phy + abuse_sex + abuse_emo +
+                      neglect_phy + neglect_emo + divorce +
+                      violence + mental + incar + sud +
+                      exposure + safety + resources,
+
+    adversity_category = dplyr::case_when(
+      num_adversities == 0  ~ 0,
+      num_adversities == 1  ~ 1,
+      num_adversities >= 2  ~ 2
+    ),
+
+    adv_single_type = as.numeric(adversity_category == 1),
+    adv_multi_type  = as.numeric(adversity_category == 2),
+
+    # Individual adversity binary indicators
+    CM_physical_abuse        = as.numeric(abuse_phy == 1),
+    CM_sexual_abuse          = as.numeric(abuse_sex == 1),
+    CM_emotional_abuse       = as.numeric(abuse_emo == 1),
+    CM_physical_neglect      = as.numeric(neglect_phy == 1),
+    CM_emotional_neglect     = as.numeric(neglect_emo == 1),
+    CM_divorce               = as.numeric(divorce == 1),
+    CM_domestic_violence     = as.numeric(violence == 1),
+    CM_parental_mental_illness   = as.numeric(mental == 1),
+    CM_parental_incarceration    = as.numeric(incar == 1),
+    CM_parental_substance_use    = as.numeric(sud == 1),
+    CM_community_violence    = as.numeric(exposure == 1),
+    CM_safety_concerns       = as.numeric(safety == 1),
+    CM_resource_scarcity     = as.numeric(resources == 1)
+  )
+
+cat("Adversity category distribution:\n")
+print(table(ela_analysis$adversity_category, useNA = "always"))
+```
+
+```{r ela-distribution-plots, fig.width=12, fig.height=8}
+# -----------------------------------------------------------------------------
+# VISUALISE ELA+ DISTRIBUTION
+# -----------------------------------------------------------------------------
+
+# Overall ELA+ score distribution
+ggplot(ela_analysis, aes(x = ela_plus)) +
+  geom_bar(fill = "steelblue", alpha = 0.7, color = "black") +
+  geom_text(stat = "count", aes(label = after_stat(count)), vjust = -0.5, size = 3) +
+  labs(
+    title    = "Distribution of ELA+ Scores at Baseline",
+    subtitle = paste("N =", sum(!is.na(ela_analysis$ela_plus))),
+    x        = "ELA+ Score (Number of Adversity Types)",
+    y        = "Number of Participants"
+  ) +
+  theme_minimal() +
+  scale_x_continuous(breaks = 0:13)
+
+# Individual adversity prevalence
+individual_vars <- c(
+  "CM_physical_abuse", "CM_sexual_abuse", "CM_emotional_abuse",
+  "CM_physical_neglect", "CM_emotional_neglect", "CM_divorce",
+  "CM_domestic_violence", "CM_parental_mental_illness",
+  "CM_parental_incarceration", "CM_parental_substance_use",
+  "CM_community_violence", "CM_safety_concerns", "CM_resource_scarcity"
+)
+
+adversity_prev <- ela_analysis %>%
+  select(all_of(individual_vars)) %>%
+  tidyr::pivot_longer(everything(), names_to = "type", values_to = "present") %>%
+  filter(!is.na(present)) %>%
+  group_by(type) %>%
+  summarise(
+    n           = n(),
+    n_present   = sum(present == 1),
+    prevalence  = n_present / n * 100,
+    .groups     = "drop"
+  ) %>%
+  arrange(desc(prevalence))
+
+ggplot(adversity_prev, aes(x = reorder(type, prevalence), y = prevalence)) +
+  geom_col(fill = "coral", alpha = 0.7, color = "black") +
+  geom_text(aes(label = paste0(round(prevalence, 1), "%")), hjust = -0.1, size = 3) +
+  labs(
+    title = "Prevalence of Individual Adversity Types at Baseline",
+    x     = "Adversity Type",
+    y     = "Prevalence (%)"
+  ) +
+  coord_flip() +
+  theme_minimal()
+```
+
+```{r save-output}
+# Save to CSV for use in subsequent scripts
+write_csv(ela_analysis, "ela_analysis_ready.csv")
+cat("Saved: ela_analysis_ready.csv\n")
+cat("Proceed to 02_covariates.Rmd\n")
+```

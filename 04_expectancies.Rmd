@@ -1,0 +1,241 @@
+---
+title: "04 - Alcohol Expectancy Scoring"
+author: "Dhatsayini Rattambige"
+date: "2026-04-01"
+output:
+  html_document: default
+  word_document: default
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+## Overview
+
+This script creates global alcohol expectancy subscales at T4 (3-year follow-up)
+from the ABCD Study, restricted to participants who were alcohol-naive at baseline.
+
+**Alcohol expectancy subscales (Alcohol Expectancy Questionnaire; AEQ):**
+
+- **Global Positive Expectancies** (4 items, scale 1-5): Beliefs that alcohol has
+  positive effects — social facilitation, cognitive enhancement, empowerment,
+  tension reduction
+- **Global Negative Expectancies** (3 items, scale 1-5): Beliefs that alcohol has
+  negative effects — social impairment, cognitive impairment, behavioural problems
+
+Subscales are scored as mean item responses (minimum 50% of items must be valid).
+Cronbach's alpha is reported for each subscale.
+
+**Alcohol-naive definition:** No alcohol use reported at baseline (T1).
+
+**Prerequisite:** Run scripts 01-03 first.
+
+## Script order
+
+1. `01_bs_setup.Rmd`
+2. `02_covariates.Rmd`
+3. `03_smri.Rmd`
+4. `04_expectancies.Rmd` <- YOU ARE HERE
+5. `05_analysis.Rmd`
+6. `06_med_mod.Rmd`
+
+---
+
+```{r load-packages}
+library(readr)
+library(tidyverse)
+library(psych)  # For reliability analysis (Cronbach's alpha)
+```
+
+```{r load-data}
+# -----------------------------------------------------------------------------
+# DATA LOADING
+#
+# Set core_path to the location of your ABCD Core data folder.
+#
+# Required files:
+#   substance-use/su_y_alc_exp.csv   Alcohol expectancy items
+#   substance-use/su_y_sui.csv       Substance use initiation (for exclusion)
+#   abcd-general/abcd_y_lt.csv       Longitudinal tracking (age)
+#
+# ABCD data access: https://nda.nih.gov/abcd
+# -----------------------------------------------------------------------------
+
+core_path <- "PATH/TO/ABCD/CORE"   # <-- update this before running
+
+su_y_alc_exp <- read_csv(file.path(core_path, "substance-use/su_y_alc_exp.csv"))
+sui_data     <- read_csv(file.path(core_path, "substance-use/su_y_sui.csv"))
+abcd_y_lt    <- read_csv(file.path(core_path, "abcd-general/abcd_y_lt.csv"))
+
+cat("Expectancy data:", nrow(su_y_alc_exp), "rows\n")
+cat("Substance use initiation data:", nrow(sui_data), "rows\n")
+
+# Check data availability across timepoints
+cat("\nExpectancy data availability by timepoint:\n")
+su_y_alc_exp %>%
+  group_by(eventname) %>%
+  summarise(n = n(),
+            n_with_data = sum(!is.na(aeq_section_q01)),
+            pct = round(n_with_data / n * 100, 1)) %>%
+  print()
+```
+
+```{r score-t4-expectancies}
+# -----------------------------------------------------------------------------
+# SCORE GLOBAL EXPECTANCY SUBSCALES AT T4
+# T4 = 3-year follow-up (eventname = "3_year_follow_up_y_arm_1")
+# -----------------------------------------------------------------------------
+
+# Global positive expectancy items
+global_positive_items <- c(
+  "aeq_section_q01",  # Tension reduction: alcohol helps relax, feel happy, less tense
+  "aeq_section_q02",  # Social facilitation: helps get along with others
+  "aeq_section_q04",  # Cognitive enhancement: helps people think better
+  "aeq_section_q06"   # Empowerment: makes person feel stronger and more powerful
+)
+
+# Global negative expectancy items
+global_negative_items <- c(
+  "aeq_section_q03",  # Social impairment: hurts how well person gets along
+  "aeq_section_q05",  # Cognitive impairment: hurts thinking and coordination
+  "aeq_section_q07"   # Behavioural problems: makes people careless or get in trouble
+)
+
+expectancy_data <- su_y_alc_exp %>%
+  filter(eventname == "3_year_follow_up_y_arm_1") %>%
+  mutate(eventname = "t4")
+
+# Score subscales (minimum 50% of items must be non-missing for a valid score)
+expectancy_scored <- expectancy_data %>%
+  mutate(across(all_of(c(global_positive_items, global_negative_items)),
+                ~ as.numeric(.))) %>%
+  rowwise() %>%
+  mutate(
+    global_positive_expectancy = if_else(
+      sum(!is.na(c_across(all_of(global_positive_items)))) >=
+        ceiling(length(global_positive_items) * 0.5),
+      mean(c_across(all_of(global_positive_items)), na.rm = TRUE),
+      NA_real_
+    ),
+    global_negative_expectancy = if_else(
+      sum(!is.na(c_across(all_of(global_negative_items)))) >=
+        ceiling(length(global_negative_items) * 0.5),
+      mean(c_across(all_of(global_negative_items)), na.rm = TRUE),
+      NA_real_
+    )
+  ) %>%
+  ungroup()
+
+cat("T4 expectancies scored for", nrow(expectancy_scored), "participants\n")
+```
+
+```{r alcohol-naive-exclusion}
+# -----------------------------------------------------------------------------
+# APPLY ALCOHOL-NAIVE EXCLUSION CRITERION
+# Participants who reported any alcohol use at baseline are excluded.
+# This ensures expectancies reflect anticipated (not experienced) effects.
+# -----------------------------------------------------------------------------
+
+baseline_substance_exclusion <- sui_data %>%
+  filter(eventname == "baseline_year_1_arm_1") %>%
+  select(src_subject_id,
+         tlfb_alc_use,    # Alcohol use
+         tlfb_mj_use,     # Cannabis use
+         tlfb_cig_use,    # Cigarette use
+         tlfb_ecig_use,   # E-cigarette use
+         tlfb_coc_use,    # Cocaine use
+         tlfb_mdma_use,   # MDMA use
+         tlfb_amp_use,    # Amphetamine use
+         tlfb_tranq_use,  # Tranquiliser use
+         tlfb_vicodin_use # Opioid use
+  ) %>%
+  mutate(
+    alcohol_use_baseline  = as.numeric(tlfb_alc_use == 1),
+    alcohol_naive_baseline = 1 - alcohol_use_baseline,
+    eventname = "t4"
+  ) %>%
+  select(src_subject_id, eventname, alcohol_use_baseline, alcohol_naive_baseline)
+
+cat("Participants with baseline alcohol use (to exclude):",
+    sum(baseline_substance_exclusion$alcohol_use_baseline, na.rm = TRUE), "\n")
+
+# Get T4 age for the sample
+t4_age <- abcd_y_lt %>%
+  filter(eventname == "3_year_follow_up_y_arm_1") %>%
+  select(src_subject_id, interview_age) %>%
+  rename(age_t4_months = interview_age) %>%
+  mutate(age_t4_years  = age_t4_months / 12,
+         eventname = "t4")
+
+# Merge and apply exclusion
+final_expectancy_data <- expectancy_scored %>%
+  left_join(baseline_substance_exclusion, by = c("src_subject_id", "eventname")) %>%
+  left_join(t4_age, by = c("src_subject_id", "eventname")) %>%
+  filter(alcohol_naive_baseline == 1) %>%
+  select(-alcohol_use_baseline, -alcohol_naive_baseline)
+
+cat("T4 expectancy sample before exclusion:", nrow(expectancy_scored), "\n")
+cat("T4 expectancy sample after exclusion (alcohol-naive):", nrow(final_expectancy_data), "\n")
+```
+
+```{r reliability-analysis}
+# -----------------------------------------------------------------------------
+# CRONBACH'S ALPHA RELIABILITY ANALYSIS
+# Reports internal consistency of each expectancy subscale.
+# -----------------------------------------------------------------------------
+
+cat("=== Cronbach's Alpha for Global Expectancy Subscales ===\n")
+
+reliability_data <- final_expectancy_data %>%
+  select(all_of(c(global_positive_items, global_negative_items)))
+
+# Global Positive Expectancies
+pos_alpha <- psych::alpha(reliability_data[global_positive_items], check.keys = TRUE)
+cat(sprintf("Global Positive Expectancies: alpha = %.3f (4 items, n = %d)\n",
+            pos_alpha$total$raw_alpha, pos_alpha$total$n.obs))
+
+# Global Negative Expectancies
+neg_alpha <- psych::alpha(reliability_data[global_negative_items], check.keys = TRUE)
+cat(sprintf("Global Negative Expectancies: alpha = %.3f (3 items, n = %d)\n",
+            neg_alpha$total$raw_alpha, neg_alpha$total$n.obs))
+
+cat("\nItem-level statistics (Global Positive):\n")
+print(pos_alpha$item.stats[c("raw.r", "std.r", "r.drop")])
+
+cat("\nItem-level statistics (Global Negative):\n")
+print(neg_alpha$item.stats[c("raw.r", "std.r", "r.drop")])
+```
+
+```{r descriptives}
+cat("=== Descriptive Statistics at T4 (Alcohol-Naive Sample) ===\n")
+
+expectancy_summary <- final_expectancy_data %>%
+  summarise(
+    n            = n(),
+    pos_mean     = mean(global_positive_expectancy, na.rm = TRUE),
+    pos_sd       = sd(global_positive_expectancy, na.rm = TRUE),
+    pos_n_valid  = sum(!is.na(global_positive_expectancy)),
+    neg_mean     = mean(global_negative_expectancy, na.rm = TRUE),
+    neg_sd       = sd(global_negative_expectancy, na.rm = TRUE),
+    neg_n_valid  = sum(!is.na(global_negative_expectancy)),
+    mean_age     = mean(age_t4_years, na.rm = TRUE),
+    sd_age       = sd(age_t4_years, na.rm = TRUE)
+  )
+
+cat(sprintf("N = %d alcohol-naive participants\n", expectancy_summary$n))
+cat(sprintf("Mean age at T4: %.1f years (SD = %.1f)\n",
+            expectancy_summary$mean_age, expectancy_summary$sd_age))
+cat(sprintf("Global Positive Expectancies: M = %.2f, SD = %.2f (n = %d)\n",
+            expectancy_summary$pos_mean, expectancy_summary$pos_sd,
+            expectancy_summary$pos_n_valid))
+cat(sprintf("Global Negative Expectancies: M = %.2f, SD = %.2f (n = %d)\n",
+            expectancy_summary$neg_mean, expectancy_summary$neg_sd,
+            expectancy_summary$neg_n_valid))
+```
+
+```{r save-output}
+write_csv(final_expectancy_data, "abcd_alcohol_expectancies_t4_alcohol_naive.csv")
+cat("Saved: abcd_alcohol_expectancies_t4_alcohol_naive.csv\n")
+cat("Proceed to 05_analysis.Rmd\n")
+```

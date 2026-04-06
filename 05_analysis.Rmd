@@ -1,0 +1,1066 @@
+---
+title: "ELAandALC_analysis"
+author: "Dhatsayini Rattambige"
+date: "2026-04-01"
+output: word_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+## R Markdown
+
+Running this code will run the analysis. All previous codes from the markdown documents need to be run FIRST to be able to successfully run this. This code runs the following :
+
+1.  Demographic table, including the final sample size determination and participant flowchart.
+
+```{r setup, include=FALSE}
+library(tidyverse)
+library(readr)
+library(knitr)
+library(kableExtra)
+library(corrplot)
+library(Hmisc)
+library(psych)
+library(RColorBrewer)
+
+
+```
+
+## Important: data paths
+Before running this script, update any `PATH/TO/ABCD/CORE` placeholders to the
+location of your local ABCD data files. See `02_covariates.Rmd` for guidance.
+
+**Prerequisite:** Run scripts 01-04 first. This script reads the processed CSV files
+produced by those scripts.
+
+## Script order
+
+1. `01_bs_setup.Rmd`
+2. `02_covariates.Rmd`
+3. `03_smri.Rmd`
+4. `04_expectancies.Rmd`
+5. `05_analysis.Rmd` <- YOU ARE HERE
+6. `06_med_mod.Rmd`
+
+---
+
+```{r load-all-datasets}
+cat("=== Loading All Datasets for Final Sample ===\n")
+
+# Load all your processed datasets 
+ela_data <- read_csv("ela_analysis_ready.csv")
+brain_data <- read_csv("abcd_brain_roi_annualized_processed.csv")
+expectancy_data <- read_csv("abcd_alcohol_expectancies_t4_alcohol_naive.csv")
+control_data <- read_csv("abcd_updated_control_variables.csv")
+school_t1 <- read_csv("school_connectedness_t1.csv")
+school_t3 <- read_csv("school_connectedness_t3.csv")
+
+cat("✓ All datasets loaded successfully\n")
+
+```
+
+```{r create-final-analytic-sample}
+cat("=== Creating Final Analytic Sample ===\n")
+
+# Merge all datasets to identify final sample
+final_sample <- expectancy_data %>%
+  # Start with alcohol-naive participants with T4 expectancies 
+filter(!is.na(global_positive_expectancy) & !is.na(global_negative_expectancy)) %>%
+  
+  # Join with all other datasets
+  inner_join(ela_data, by = "src_subject_id") %>%
+  inner_join(brain_data, by = "src_subject_id") %>%
+  inner_join(control_data, by = "src_subject_id") %>%
+  
+  # Fix the column name conflict - use the version from control_data (.y)
+  mutate(age_t4_years = age_t4_years.y) %>%
+  
+ # Filter for participants with complete key data
+  filter(
+    # Must have brain data (check for specific bilateral measure that should exist)
+    !is.na(smri_vol_cdk_sufrbilateral_annualized_pct_change),    
+    # Must have control variables
+    !is.na(age_t4_years) & !is.na(sex) & !is.na(race_ethnicity),
+    # Must have ELA data
+    !is.na(ela_plus) & !is.na(adversity_category)
+    # REMOVED T2 expectancy filters - these will be handled with FIML (75 missing each = 1.1%)
+  )
+  
+
+cat("Sample size before outlier removal:", nrow(final_sample), "participants\n")
+
+# ADD OUTLIER REMOVAL HERE:
+# Remove participants with biologically implausible brain volume changes (>200%)
+brain_regions <- names(final_sample)[grepl("bilateral_annualized_pct_change", names(final_sample))]
+
+# Check for extreme outliers across any brain region
+outlier_threshold <- 200  # >200% volume change is anatomically impossible
+
+extreme_outliers <- final_sample %>%
+  rowwise() %>%
+  mutate(
+    max_brain_change = max(c_across(all_of(brain_regions)), na.rm = TRUE)
+  ) %>%
+  filter(max_brain_change > outlier_threshold) %>%
+  select(src_subject_id, max_brain_change)
+
+if(nrow(extreme_outliers) > 0) {
+  cat("Removing", nrow(extreme_outliers), "participant(s) with biologically implausible brain volume changes (>200%)\n")
+  cat("Removed participants:\n")
+  print(extreme_outliers)
+  
+  # Remove the outliers
+  final_sample <- final_sample %>%
+    rowwise() %>%
+    mutate(max_brain_change = max(c_across(all_of(brain_regions)), na.rm = TRUE)) %>%
+    filter(max_brain_change <= outlier_threshold) %>%
+    select(-max_brain_change)
+} else {
+  cat("No biologically implausible outliers found.\n")
+}
+
+cat("Final analytic sample size:", nrow(final_sample), "alcohol-naive participants\n")
+```
+
+```{r create-demographic-table}
+cat("=== Creating Demographic Table ===\n")
+
+# Create demographic summary
+demographic_summary <- final_sample %>%
+  summarise(
+    # Sample size
+    N = n(),
+    
+    # Age statistics
+    Age_Mean = round(mean(age_t4_years, na.rm = TRUE), 2),
+    Age_SD = round(sd(age_t4_years, na.rm = TRUE), 2),
+    Age_Range = paste0(round(min(age_t4_years, na.rm = TRUE), 1), " - ", 
+                      round(max(age_t4_years, na.rm = TRUE), 1)),
+    
+    # Sex distribution
+    Male_n = sum(sex == "Male", na.rm = TRUE),
+    Female_n = sum(sex == "Female", na.rm = TRUE),
+    Other_Sex_n = sum(sex == "Other", na.rm = TRUE),
+    
+    Male_pct = round(100 * Male_n / N, 1),
+    Female_pct = round(100 * Female_n / N, 1),
+    Other_Sex_pct = round(100 * Other_Sex_n / N, 1),
+    
+    # Race/ethnicity distribution
+    White_n = sum(race_ethnicity == "White", na.rm = TRUE),
+    Black_n = sum(race_ethnicity == "Black", na.rm = TRUE),
+    Hispanic_n = sum(race_ethnicity == "Hispanic", na.rm = TRUE),
+    Asian_n = sum(race_ethnicity == "Asian", na.rm = TRUE),
+    Other_Race_n = sum(race_ethnicity == "Other/Mixed", na.rm = TRUE),
+    
+    White_pct = round(100 * White_n / N, 1),
+    Black_pct = round(100 * Black_n / N, 1),
+    Hispanic_pct = round(100 * Hispanic_n / N, 1),
+    Asian_pct = round(100 * Asian_n / N, 1),
+    Other_Race_pct = round(100 * Other_Race_n / N, 1),
+    
+    # Prenatal substance exposure
+    Prenatal_Exposure_n = sum(prenatal_substance == 1, na.rm = TRUE),
+    Prenatal_Exposure_pct = round(100 * mean(prenatal_substance, na.rm = TRUE), 1),
+    
+    # ELA statistics
+    ELA_Mean = round(mean(ela_plus, na.rm = TRUE), 2),
+    ELA_SD = round(sd(ela_plus, na.rm = TRUE), 2),
+    ELA_Range = paste0(min(ela_plus, na.rm = TRUE), " - ", max(ela_plus, na.rm = TRUE)),
+    
+    # Adversity categories
+    No_Adversity_n = sum(adversity_category == 0, na.rm = TRUE),
+    Single_Adversity_n = sum(adversity_category == 1, na.rm = TRUE),
+    Multiple_Adversity_n = sum(adversity_category == 2, na.rm = TRUE),
+    
+    No_Adversity_pct = round(100 * No_Adversity_n / N, 1),
+    Single_Adversity_pct = round(100 * Single_Adversity_n / N, 1),
+    Multiple_Adversity_pct = round(100 * Multiple_Adversity_n / N, 1),
+    
+    # Individual adversity types
+    Physical_Abuse_n = sum(CM_physical_abuse == 1, na.rm = TRUE),
+    Physical_Abuse_pct = round(100 * Physical_Abuse_n / N, 1),
+    
+    Sexual_Abuse_n = sum(CM_sexual_abuse == 1, na.rm = TRUE),
+    Sexual_Abuse_pct = round(100 * Sexual_Abuse_n / N, 1),
+    
+    Emotional_Abuse_n = sum(CM_emotional_abuse == 1, na.rm = TRUE),
+    Emotional_Abuse_pct = round(100 * Emotional_Abuse_n / N, 1),
+    
+    Physical_Neglect_n = sum(CM_physical_neglect == 1, na.rm = TRUE),
+    Physical_Neglect_pct = round(100 * Physical_Neglect_n / N, 1),
+    
+    Emotional_Neglect_n = sum(CM_emotional_neglect == 1, na.rm = TRUE),
+    Emotional_Neglect_pct = round(100 * Emotional_Neglect_n / N, 1),
+    
+    Divorce_n = sum(CM_divorce == 1, na.rm = TRUE),
+    Divorce_pct = round(100 * Divorce_n / N, 1),
+    
+    Domestic_Violence_n = sum(CM_domestic_violence == 1, na.rm = TRUE),
+    Domestic_Violence_pct = round(100 * Domestic_Violence_n / N, 1),
+    
+    Parental_Mental_n = sum(CM_parental_mental_illness == 1, na.rm = TRUE),
+    Parental_Mental_pct = round(100 * Parental_Mental_n / N, 1),
+    
+    Parental_Incarc_n = sum(CM_parental_incarceration == 1, na.rm = TRUE),
+    Parental_Incarc_pct = round(100 * Parental_Incarc_n / N, 1),
+    
+    Parental_Substance_n = sum(CM_parental_substance_use == 1, na.rm = TRUE),
+    Parental_Substance_pct = round(100 * Parental_Substance_n / N, 1),
+    
+    Community_Violence_n = sum(CM_community_violence == 1, na.rm = TRUE),
+    Community_Violence_pct = round(100 * Community_Violence_n / N, 1),
+    
+    Safety_Concerns_n = sum(CM_safety_concerns == 1, na.rm = TRUE),
+    Safety_Concerns_pct = round(100 * Safety_Concerns_n / N, 1),
+    
+    Resource_Scarcity_n = sum(CM_resource_scarcity == 1, na.rm = TRUE),
+    Resource_Scarcity_pct = round(100 * Resource_Scarcity_n / N, 1),
+    
+    # T2 Expectancy controls - CORRECTED FOR GLOBAL EXPECTANCIES
+    T2_Global_Positive_Available = if("global_positive_expectancy_t2" %in% names(final_sample)) {
+      sum(!is.na(global_positive_expectancy_t2))
+    } else { 0 },
+    T2_Global_Positive_pct = if("global_positive_expectancy_t2" %in% names(final_sample)) {
+      round(100 * T2_Global_Positive_Available / N, 1)
+    } else { 0 },
+    
+    T2_Global_Negative_Available = if("global_negative_expectancy_t2" %in% names(final_sample)) {
+      sum(!is.na(global_negative_expectancy_t2))
+    } else { 0 },
+    T2_Global_Negative_pct = if("global_negative_expectancy_t2" %in% names(final_sample)) {
+      round(100 * T2_Global_Negative_Available / N, 1)
+    } else { 0 },
+    
+  )
+
+# Create demographic table with individual adversities
+demo_table <- data.frame(
+  Characteristic = c(
+    "Sample Size",
+    "Age at T4 (years)",
+    "  Mean (SD)",
+    "  Range",
+    "",
+    "Sex, n (%)",
+    "  Male",
+    "  Female", 
+    "  Other",
+    "",
+    "Race/Ethnicity, n (%)",
+    "  White",
+    "  Black",
+    "  Hispanic",
+    "  Asian",
+    "  Other/Mixed",
+    "",
+    "Prenatal Substance Exposure, n (%)",
+    "",
+    "Early Life Adversity (ELA+)",
+    "  Mean (SD)",
+    "  Range",
+    "",
+    "Adversity Categories, n (%)",
+    "  No adversity",
+    "  Single-type",
+    "  Multi-type",
+    "",
+    "Individual Adversity Types, n (%)",
+    "  Physical abuse",
+    "  Sexual abuse",
+    "  Emotional abuse",
+    "  Physical neglect",
+    "  Emotional neglect",
+    "  Parental divorce",
+    "  Domestic violence",
+    "  Parental mental illness",
+    "  Parental incarceration",
+    "  Parental substance use",
+    "  Community violence",
+    "  Safety concerns",
+    "  Resource scarcity",
+    "",
+    "T2 Expectancy Controls Available, n (%)",
+    "  Global positive expectancies",
+    "  Global negative expectancies"
+  ),
+  
+  Value = c(
+    as.character(demographic_summary$N),
+    "",
+    paste0(demographic_summary$Age_Mean, " (", demographic_summary$Age_SD, ")"),
+    demographic_summary$Age_Range,
+    "",
+    "",
+    paste0(demographic_summary$Male_n, " (", demographic_summary$Male_pct, "%)"),
+    paste0(demographic_summary$Female_n, " (", demographic_summary$Female_pct, "%)"),
+    paste0(demographic_summary$Other_Sex_n, " (", demographic_summary$Other_Sex_pct, "%)"),
+    "",
+    "",
+    paste0(demographic_summary$White_n, " (", demographic_summary$White_pct, "%)"),
+    paste0(demographic_summary$Black_n, " (", demographic_summary$Black_pct, "%)"),
+    paste0(demographic_summary$Hispanic_n, " (", demographic_summary$Hispanic_pct, "%)"),
+    paste0(demographic_summary$Asian_n, " (", demographic_summary$Asian_pct, "%)"),
+    paste0(demographic_summary$Other_Race_n, " (", demographic_summary$Other_Race_pct, "%)"),
+    "",
+    paste0(demographic_summary$Prenatal_Exposure_n, " (", demographic_summary$Prenatal_Exposure_pct, "%)"),
+    "",
+    "",
+    paste0(demographic_summary$ELA_Mean, " (", demographic_summary$ELA_SD, ")"),
+    demographic_summary$ELA_Range,
+    "",
+    "",
+    paste0(demographic_summary$No_Adversity_n, " (", demographic_summary$No_Adversity_pct, "%)"),
+    paste0(demographic_summary$Single_Adversity_n, " (", demographic_summary$Single_Adversity_pct, "%)"),
+    paste0(demographic_summary$Multiple_Adversity_n, " (", demographic_summary$Multiple_Adversity_pct, "%)"),
+    "",
+    "",
+    paste0(demographic_summary$Physical_Abuse_n, " (", demographic_summary$Physical_Abuse_pct, "%)"),
+    paste0(demographic_summary$Sexual_Abuse_n, " (", demographic_summary$Sexual_Abuse_pct, "%)"),
+    paste0(demographic_summary$Emotional_Abuse_n, " (", demographic_summary$Emotional_Abuse_pct, "%)"),
+    paste0(demographic_summary$Physical_Neglect_n, " (", demographic_summary$Physical_Neglect_pct, "%)"),
+    paste0(demographic_summary$Emotional_Neglect_n, " (", demographic_summary$Emotional_Neglect_pct, "%)"),
+    paste0(demographic_summary$Divorce_n, " (", demographic_summary$Divorce_pct, "%)"),
+    paste0(demographic_summary$Domestic_Violence_n, " (", demographic_summary$Domestic_Violence_pct, "%)"),
+    paste0(demographic_summary$Parental_Mental_n, " (", demographic_summary$Parental_Mental_pct, "%)"),
+    paste0(demographic_summary$Parental_Incarc_n, " (", demographic_summary$Parental_Incarc_pct, "%)"),
+    paste0(demographic_summary$Parental_Substance_n, " (", demographic_summary$Parental_Substance_pct, "%)"),
+    paste0(demographic_summary$Community_Violence_n, " (", demographic_summary$Community_Violence_pct, "%)"),
+    paste0(demographic_summary$Safety_Concerns_n, " (", demographic_summary$Safety_Concerns_pct, "%)"),
+    paste0(demographic_summary$Resource_Scarcity_n, " (", demographic_summary$Resource_Scarcity_pct, "%)"),
+    "",
+    "",
+    paste0(demographic_summary$T2_Global_Positive_Available, " (", demographic_summary$T2_Global_Positive_pct, "%)"),
+    paste0(demographic_summary$T2_Global_Negative_Available, " (", demographic_summary$T2_Global_Negative_pct, "%)")
+  )
+)
+
+# Display formatted table
+kable(demo_table, 
+      col.names = c("Characteristic", "Value"),
+      caption = "Demographic Characteristics of Final Analytic Sample (Alcohol-Naive Participants)") %>%
+  kable_styling(bootstrap_options = c("striped", "condensed")) %>%
+  row_spec(c(1, 6, 11, 18, 20, 24, 29, 45), bold = TRUE)
+
+# Save demographic table
+write_csv(demo_table, "demographic_table_final_sample.csv")
+cat("\n✓ Enhanced demographic table saved to: demographic_table_final_sample.csv\n")
+
+```
+
+
+
+```{r sample-size-flowchart-info}
+cat("=== SAMPLE SIZE FLOWCHART INFORMATION ===\n")
+
+# Provide information for CONSORT-style flowchart
+cat("For your flowchart/methods section:\n\n")
+
+cat("Initial ABCD sample: [Get from your full dataset]\n")
+cat("With T4 expectancy data:", nrow(expectancy_data), "\n")
+cat("alcohol-naive at baseline:", nrow(final_sample), "\n")
+cat("With complete brain data: [Already filtered]\n")
+cat("Final analytic sample:", nrow(final_sample), "\n\n")
+
+cat("Key exclusions:\n")
+cat("- Any baseline alcohol use\n")
+cat("- Missing T4 expectancy data\n") 
+cat("- Missing brain imaging data\n")
+cat("- Missing key control variables\n\n")
+
+cat("This is your N for all analyses!\n")
+```
+
+Note that the `echo = FALSE` parameter was added to the code chunk to prevent printing of the R code that generated the plot.
+
+```{r understanding associations}
+# =============================================================================
+# ASSOCIATION TESTING: SETUP AND PREPARATION
+# =============================================================================
+# Purpose: Prepare data and helper functions for association testing
+# These tests establish relationships among variables before mediation/moderation
+
+
+cat("=== ASSOCIATION TESTING SETUP ===\n")
+cat("Preparing data for comprehensive association testing\n\n")
+
+library(tidyverse)
+library(kableExtra)
+
+# Prepare association data
+association_data <- final_sample %>%
+  select(
+    # Categorical adversity (ordinal: 0, 1, 2)
+    adversity_category,
+    
+    # Individual adversity types (binary)
+    CM_physical_abuse, CM_sexual_abuse, CM_emotional_abuse,
+    CM_physical_neglect, CM_emotional_neglect, CM_divorce,
+    CM_domestic_violence, CM_parental_mental_illness,
+    CM_parental_incarceration, CM_parental_substance_use,
+    CM_community_violence, CM_safety_concerns, CM_resource_scarcity,
+    
+    # Brain volumes (continuous)
+    all_of(names(final_sample)[grepl("bilateral_annualized_pct_change$", names(final_sample))]),
+    
+    # Expectancies (continuous)
+    global_positive_expectancy,
+    global_negative_expectancy
+  )
+
+# Define variable lists
+brain_vars <- names(association_data)[grepl("bilateral_annualized_pct_change$", names(association_data))]
+individual_adversity_vars <- c("CM_physical_abuse", "CM_sexual_abuse", "CM_emotional_abuse",
+                               "CM_physical_neglect", "CM_emotional_neglect", "CM_divorce",
+                               "CM_domestic_violence", "CM_parental_mental_illness",
+                               "CM_parental_incarceration", "CM_parental_substance_use",
+                               "CM_community_violence", "CM_safety_concerns", "CM_resource_scarcity")
+expectancy_vars <- c("global_positive_expectancy", "global_negative_expectancy")
+
+cat("Variables identified:\n")
+cat("- Brain regions:", length(brain_vars), "\n")
+cat("- Individual adversities:", length(individual_adversity_vars), "\n")
+cat("- Expectancy outcomes:", length(expectancy_vars), "\n")
+
+# Helper function: Clean brain region names
+clean_brain_names <- function(brain_var) {
+  case_when(
+    grepl("sufr", brain_var) ~ "Superior frontal gyrus",
+    grepl("rrmdfr", brain_var) ~ "Rostral middle frontal",
+    grepl("parsopc", brain_var) ~ "IFG pars opercularis",
+    grepl("parstgris", brain_var) ~ "IFG pars triangularis",
+    grepl("parsobis", brain_var) ~ "IFG pars orbitalis",
+    grepl("mobfr", brain_var) ~ "Medial orbitofrontal",
+    grepl("rracate", brain_var) ~ "Rostral anterior cingulate",
+    grepl("insula", brain_var) ~ "Insula",
+    grepl("amygdala", brain_var) ~ "Amygdala",
+    grepl("hpus", brain_var) ~ "Hippocampus",
+    grepl("aa", brain_var) ~ "Nucleus accumbens",
+    grepl("tp", brain_var) ~ "Thalamus",
+    TRUE ~ brain_var
+  )
+}
+
+# Helper function: Clean adversity names
+clean_adversity_names <- function(adv_var) {
+  case_when(
+    adv_var == "CM_physical_abuse" ~ "Physical abuse",
+    adv_var == "CM_sexual_abuse" ~ "Sexual abuse",
+    adv_var == "CM_emotional_abuse" ~ "Emotional abuse",
+    adv_var == "CM_physical_neglect" ~ "Physical neglect",
+    adv_var == "CM_emotional_neglect" ~ "Emotional neglect",
+    adv_var == "CM_divorce" ~ "Parental divorce",
+    adv_var == "CM_domestic_violence" ~ "Domestic violence",
+    adv_var == "CM_parental_mental_illness" ~ "Parental mental illness",
+    adv_var == "CM_parental_incarceration" ~ "Parental incarceration",
+    adv_var == "CM_parental_substance_use" ~ "Parental substance use",
+    adv_var == "CM_community_violence" ~ "Community violence",
+    adv_var == "CM_safety_concerns" ~ "Safety concerns",
+    adv_var == "CM_resource_scarcity" ~ "Resource scarcity",
+    TRUE ~ adv_var
+  )
+}
+
+cat("\n✓ Setup complete!\n")
+
+# =============================================================================
+# TABLE 1: CATEGORICAL ADVERSITY GROUP COMPARISONS (CORRECTED FDR)
+# =============================================================================
+# Correction: Apply FDR across ALL 42 tests (14 outcomes × 3 comparisons)
+# Not separately for each comparison type
+
+library(tidyverse)
+library(kableExtra)
+
+cat("=== TABLE 1: CATEGORICAL ADVERSITY GROUP COMPARISONS ===\n")
+cat("Comparing: No adversity vs Single-type vs Multi-type\n")
+cat("Test: Independent t-tests (pairwise comparisons)\n")
+cat("FDR: Correcting across ALL 42 tests (not separately by comparison type)\n\n")
+
+# =============================================================================
+# 1. PREPARE DATA
+# =============================================================================
+
+comparison_data <- final_sample %>%
+  select(
+    adversity_category,
+    contains("bilateral_annualized_pct_change"),
+    global_positive_expectancy,
+    global_negative_expectancy
+  ) %>%
+  mutate(
+    adversity_group = case_when(
+      adversity_category == 0 ~ "No adversity",
+      adversity_category == 1 ~ "Single-type",
+      adversity_category == 2 ~ "Multi-type"
+    )
+  )
+
+# Get variable lists
+brain_vars <- names(comparison_data)[grepl("bilateral_annualized_pct_change", names(comparison_data))]
+expectancy_vars <- c("global_positive_expectancy", "global_negative_expectancy")
+all_outcomes <- c(expectancy_vars, brain_vars)
+
+cat("Outcomes to compare:", length(all_outcomes), "\n")
+cat("  - Expectancies:", length(expectancy_vars), "\n")
+cat("  - Brain regions:", length(brain_vars), "\n")
+cat("  - Total tests: ", length(all_outcomes), "× 3 comparisons =", length(all_outcomes) * 3, "\n\n")
+
+# =============================================================================
+# 2. CALCULATE DESCRIPTIVES BY GROUP
+# =============================================================================
+
+cat("Calculating descriptives for each group...\n")
+
+calculate_group_stats <- function(data, outcome_var) {
+  data %>%
+    group_by(adversity_group) %>%
+    summarise(
+      n = sum(!is.na(.data[[outcome_var]])),
+      M = mean(.data[[outcome_var]], na.rm = TRUE),
+      SD = sd(.data[[outcome_var]], na.rm = TRUE),
+      .groups = "drop"
+    ) %>%
+    pivot_wider(
+      names_from = adversity_group,
+      values_from = c(n, M, SD),
+      names_glue = "{adversity_group}_{.value}"
+    )
+}
+
+# =============================================================================
+# 3. PAIRWISE T-TESTS
+# =============================================================================
+
+cat("Running pairwise t-tests...\n")
+
+run_pairwise_tests <- function(data, outcome_var) {
+  
+  # Extract data for each group
+  no_adv <- data %>% filter(adversity_category == 0) %>% pull(.data[[outcome_var]])
+  single <- data %>% filter(adversity_category == 1) %>% pull(.data[[outcome_var]])
+  multi <- data %>% filter(adversity_category == 2) %>% pull(.data[[outcome_var]])
+  
+  # Test 1: No adversity vs Single-type
+  t1 <- t.test(no_adv, single)
+  
+  # Test 2: No adversity vs Multi-type
+  t2 <- t.test(no_adv, multi)
+  
+  # Test 3: Single-type vs Multi-type
+  t3 <- t.test(single, multi)
+  
+  return(data.frame(
+    no_vs_single_t = t1$statistic,
+    no_vs_single_p = t1$p.value,
+    no_vs_multi_t = t2$statistic,
+    no_vs_multi_p = t2$p.value,
+    single_vs_multi_t = t3$statistic,
+    single_vs_multi_p = t3$p.value
+  ))
+}
+
+# =============================================================================
+# 4. COMBINE RESULTS
+# =============================================================================
+
+cat("Creating comprehensive comparison table...\n")
+
+results_list <- list()
+
+for(outcome in all_outcomes) {
+  
+  # Get descriptives
+  descriptives <- calculate_group_stats(comparison_data, outcome)
+  
+  # Get pairwise tests
+  pairwise <- run_pairwise_tests(comparison_data, outcome)
+  
+  # Combine
+  result <- cbind(
+    Outcome = outcome,
+    descriptives,
+    pairwise
+  )
+  
+  results_list[[outcome]] <- result
+}
+
+# Combine all results
+all_results <- bind_rows(results_list)
+
+# =============================================================================
+# 5. APPLY FDR CORRECTION (CORRECTED METHOD)
+# =============================================================================
+
+cat("Applying FDR correction across ALL pairwise tests...\n")
+
+# CORRECTED: Apply FDR across ALL 42 p-values together
+# Create vector of all p-values
+all_p_values <- c(all_results$no_vs_single_p, 
+                  all_results$no_vs_multi_p, 
+                  all_results$single_vs_multi_p)
+
+# Apply FDR correction to all p-values
+all_p_fdr <- p.adjust(all_p_values, method = "BH")
+
+# Split back into separate columns
+n_tests <- nrow(all_results)
+all_results <- all_results %>%
+  mutate(
+    no_vs_single_p_fdr = all_p_fdr[1:n_tests],
+    no_vs_multi_p_fdr = all_p_fdr[(n_tests+1):(2*n_tests)],
+    single_vs_multi_p_fdr = all_p_fdr[(2*n_tests+1):(3*n_tests)]
+  )
+
+cat("FDR correction applied across", length(all_p_values), "total tests\n\n")
+
+# =============================================================================
+# 6. FORMAT FOR APA TABLE
+# =============================================================================
+
+cat("Formatting APA-style table...\n")
+
+# Clean outcome names
+clean_outcome_names <- function(outcome) {
+  case_when(
+    outcome == "global_positive_expectancy" ~ "Positive expectancies",
+    outcome == "global_negative_expectancy" ~ "Negative expectancies",
+    grepl("sufr", outcome) ~ "Superior frontal gyrus",
+    grepl("rrmdfr", outcome) ~ "Rostral middle frontal",
+    grepl("parsopc", outcome) ~ "IFG pars opercularis",
+    grepl("parstgris", outcome) ~ "IFG pars triangularis",
+    grepl("parsobis", outcome) ~ "IFG pars orbitalis",
+    grepl("mobfr", outcome) ~ "Medial orbitofrontal",
+    grepl("rracate", outcome) ~ "Rostral anterior cingulate",
+    grepl("insula", outcome) ~ "Insula",
+    grepl("amygdala", outcome) ~ "Amygdala",
+    grepl("hpus", outcome) ~ "Hippocampus",
+    grepl("aa", outcome) ~ "Nucleus accumbens",
+    grepl("tp", outcome) ~ "Thalamus",
+    TRUE ~ outcome
+  )
+}
+
+# Format significance
+format_sig <- function(p_val) {
+  case_when(
+    is.na(p_val) ~ "",
+    p_val < 0.001 ~ "***",
+    p_val < 0.01 ~ "**",
+    p_val < 0.05 ~ "*",
+    TRUE ~ ""
+  )
+}
+
+# Format p-value for APA (no leading zero)
+format_p_apa <- function(p_val) {
+  if(is.na(p_val)) return("")
+  if(p_val < 0.001) return("< .001")
+  
+  formatted <- sprintf("%.3f", p_val)
+  formatted <- sub("^0", "", formatted)  # Remove leading zero
+  return(formatted)
+}
+
+# Create APA table
+table1_apa <- all_results %>%
+  mutate(
+    Outcome = clean_outcome_names(Outcome),
+    
+    # Format descriptives as M (SD)
+    `No adversity` = sprintf("%.2f (%.2f)", `No adversity_M`, `No adversity_SD`),
+    `Single-type` = sprintf("%.2f (%.2f)", `Single-type_M`, `Single-type_SD`),
+    `Multi-type` = sprintf("%.2f (%.2f)", `Multi-type_M`, `Multi-type_SD`),
+    
+    # Format t-tests in APA style: t (p)*
+    `No vs. Single` = paste0(
+      sprintf("%.2f (", no_vs_single_t),
+      format_p_apa(no_vs_single_p_fdr),
+      ")",
+      format_sig(no_vs_single_p_fdr)
+    ),
+    
+    `No vs. Multi` = paste0(
+      sprintf("%.2f (", no_vs_multi_t),
+      format_p_apa(no_vs_multi_p_fdr),
+      ")",
+      format_sig(no_vs_multi_p_fdr)
+    ),
+    
+    `Single vs. Multi` = paste0(
+      sprintf("%.2f (", single_vs_multi_t),
+      format_p_apa(single_vs_multi_p_fdr),
+      ")",
+      format_sig(single_vs_multi_p_fdr)
+    )
+  ) %>%
+  select(Outcome, `No adversity`, `Single-type`, `Multi-type`,
+         `No vs. Single`, `No vs. Multi`, `Single vs. Multi`)
+
+# =============================================================================
+# 7. SAVE TABLES
+# =============================================================================
+
+write.csv(table1_apa, "/mnt/user-data/outputs/Table1_GroupComparisons_Corrected.csv", 
+          row.names = FALSE)
+
+cat("\n✓ Table saved: Table1_GroupComparisons_Corrected.csv\n")
+
+# =============================================================================
+# 8. SUMMARY STATISTICS
+# =============================================================================
+
+cat("\n=== SUMMARY OF GROUP COMPARISONS ===\n\n")
+
+# Count significant comparisons
+n_sig_no_single <- sum(all_results$no_vs_single_p_fdr < 0.05, na.rm = TRUE)
+n_sig_no_multi <- sum(all_results$no_vs_multi_p_fdr < 0.05, na.rm = TRUE)
+n_sig_single_multi <- sum(all_results$single_vs_multi_p_fdr < 0.05, na.rm = TRUE)
+
+cat("Total outcomes tested:", nrow(all_results), "\n")
+cat("Total statistical tests:", nrow(all_results) * 3, "\n\n")
+
+cat("Significant group differences (FDR-corrected across all 42 tests):\n")
+cat("  No adversity vs Single-type:", n_sig_no_single, "\n")
+cat("  No adversity vs Multi-type:", n_sig_no_multi, "\n")
+cat("  Single-type vs Multi-type:", n_sig_single_multi, "\n\n")
+
+# Compare with uncorrected results
+n_uncorr_no_single <- sum(all_results$no_vs_single_p < 0.05, na.rm = TRUE)
+n_uncorr_no_multi <- sum(all_results$no_vs_multi_p < 0.05, na.rm = TRUE)
+n_uncorr_single_multi <- sum(all_results$single_vs_multi_p < 0.05, na.rm = TRUE)
+
+cat("Comparison with uncorrected p-values:\n")
+cat("  No vs Single: ", n_uncorr_no_single, "(uncorrected) →", n_sig_no_single, "(FDR)\n")
+cat("  No vs Multi: ", n_uncorr_no_multi, "(uncorrected) →", n_sig_no_multi, "(FDR)\n")
+cat("  Single vs Multi: ", n_uncorr_single_multi, "(uncorrected) →", n_sig_single_multi, "(FDR)\n\n")
+
+# Show which outcomes differ (FDR-corrected)
+if(n_sig_no_multi > 0) {
+  cat("Outcomes differing between No adversity and Multi-type (most relevant):\n")
+  sig_outcomes <- all_results %>%
+    filter(no_vs_multi_p_fdr < 0.05) %>%
+    mutate(Outcome = clean_outcome_names(Outcome)) %>%
+    select(Outcome, no_vs_multi_t, no_vs_multi_p_fdr) %>%
+    arrange(no_vs_multi_p_fdr)
+  print(sig_outcomes)
+  cat("\n")
+}
+
+cat("✓ TABLE 1 COMPLETE - CORRECTED FDR APPROACH!\n\n")
+
+cat("KEY IMPROVEMENT:\n")
+cat("FDR now correctly applied across ALL 42 tests simultaneously\n")
+cat("(Previously was applied separately to each comparison type)\n")
+cat("This is more conservative and statistically appropriate.\n")
+
+# =============================================================================
+# TABLE 2: INDIVIDUAL ADVERSITY TYPES × OUTCOMES
+# =============================================================================
+# Test: Point-biserial correlation
+# Variables: Binary adversity (yes/no) × Continuous outcomes
+# Purpose: Show if specific adversity types associate with brain/expectancies
+# Interpretation: Exposure to specific adversity → changes in outcomes?
+# Note: Point-biserial is just Pearson correlation with a binary variable
+
+
+cat("=== TABLE 2: Individual Adversity Types × Outcomes ===\n")
+cat("Test: Point-biserial correlation (binary × continuous)\n")
+cat("Each adversity type tested separately\n\n")
+
+individual_associations <- data.frame()
+
+cat("Testing individual adversities × expectancies...\n")
+# Test each individual adversity × expectancies
+for(adversity in individual_adversity_vars) {
+  for(outcome in expectancy_vars) {
+    
+    # Point-biserial correlation (Pearson with binary variable)
+    cor_test <- cor.test(association_data[[adversity]], 
+                         association_data[[outcome]], 
+                         method = "pearson")
+    
+    individual_associations <- rbind(individual_associations, data.frame(
+      Adversity = clean_adversity_names(adversity),
+      Outcome = ifelse(outcome == "global_positive_expectancy",
+                       "Global positive expectancies",
+                       "Global negative expectancies"),
+      r_pb = cor_test$estimate,
+      p_value = cor_test$p.value,
+      n = sum(!is.na(association_data[[adversity]]) & !is.na(association_data[[outcome]]))
+    ))
+  }
+}
+
+cat("Testing individual adversities × brain volumes...\n")
+# Test each individual adversity × brain volumes
+for(adversity in individual_adversity_vars) {
+  for(brain in brain_vars) {
+    
+    cor_test <- cor.test(association_data[[adversity]], 
+                         association_data[[brain]], 
+                         method = "pearson")
+    
+    individual_associations <- rbind(individual_associations, data.frame(
+      Adversity = clean_adversity_names(adversity),
+      Outcome = clean_brain_names(brain),
+      r_pb = cor_test$estimate,
+      p_value = cor_test$p.value,
+      n = sum(!is.na(association_data[[adversity]]) & !is.na(association_data[[brain]]))
+    ))
+  }
+}
+
+# Apply FDR correction across all tests
+individual_associations$p_fdr <- p.adjust(individual_associations$p_value, method = "BH")
+
+# Format Table 2
+table2 <- individual_associations %>%
+  mutate(
+    r = sprintf("%.3f", r_pb),
+    p = case_when(
+      p_fdr < 0.001 ~ "< .001***",
+      p_fdr < 0.01 ~ sprintf("%.3f**", p_fdr),
+      p_fdr < 0.05 ~ sprintf("%.3f*", p_fdr),
+      TRUE ~ sprintf("%.3f", p_fdr)
+    )
+  ) %>%
+  select(Adversity, Outcome, r, p, n)
+
+# Save Table 2
+write.csv(table2, "Table2_Individual_Adversity_Associations.csv", row.names = FALSE)
+
+# Create APA-formatted table
+kable2 <- table2 %>%
+  kable(caption = "Table 2. Associations Between Individual Adversity Types and Outcomes",
+        col.names = c("Adversity Type", "Outcome", "r", "p (FDR)", "n"),
+        align = c("l", "l", "c", "c", "c")) %>%
+  kable_styling(bootstrap_options = c("striped", "condensed"), font_size = 9) %>%
+  footnote(general = "Note. *p < .05. **p < .01. ***p < .001 (FDR-corrected). Point-biserial correlations between binary adversity exposure (0 = no, 1 = yes) and continuous outcomes.",
+           general_title = "")
+
+kable2 %>% save_kable("Table2_Individual_Adversity_Associations.html")
+
+cat("\n✓ Table 2 complete!\n")
+cat("  - Total tests:", nrow(table2), "\n")
+cat("  - Significant before FDR:", sum(individual_associations$p_value < 0.05), "\n")
+cat("  - Significant after FDR:", sum(individual_associations$p_fdr < 0.05), "\n\n")
+
+
+# =============================================================================
+# TABLE 3: BRAIN × EXPECTANCY ASSOCIATIONS
+# =============================================================================
+# Test: Spearman correlation
+# Variables: Brain volumes (continuous) × Expectancies (continuous)
+# Purpose: Show if brain structure associates with alcohol expectancies
+# Interpretation: Brain volume changes → expectancy differences?
+# Note: Using Spearman because brain data may not be normally distributed
+
+
+cat("=== TABLE 3: Brain × Expectancy Associations ===\n")
+cat("Test: Spearman correlation (continuous × continuous)\n")
+cat("Testing all brain regions with both expectancy types\n\n")
+
+brain_expectancy_associations <- data.frame()
+
+for(brain in brain_vars) {
+  for(outcome in expectancy_vars) {
+    
+    cor_test <- cor.test(association_data[[brain]], 
+                         association_data[[outcome]], 
+                         method = "spearman",
+                         exact = FALSE)
+    
+    brain_expectancy_associations <- rbind(brain_expectancy_associations, data.frame(
+      Brain_Region = clean_brain_names(brain),
+      Expectancy = ifelse(outcome == "global_positive_expectancy",
+                          "Global positive expectancies",
+                          "Global negative expectancies"),
+      rho = cor_test$estimate,
+      p_value = cor_test$p.value,
+      n = sum(!is.na(association_data[[brain]]) & !is.na(association_data[[outcome]]))
+    ))
+  }
+}
+
+# Apply FDR correction
+brain_expectancy_associations$p_fdr <- p.adjust(brain_expectancy_associations$p_value, method = "BH")
+
+# Format Table 3
+table3 <- brain_expectancy_associations %>%
+  mutate(
+    ρ = sprintf("%.3f", rho),
+    p = case_when(
+      p_fdr < 0.001 ~ "< .001***",
+      p_fdr < 0.01 ~ sprintf("%.3f**", p_fdr),
+      p_fdr < 0.05 ~ sprintf("%.3f*", p_fdr),
+      TRUE ~ sprintf("%.3f", p_fdr)
+    )
+  ) %>%
+  select(Brain_Region, Expectancy, ρ, p, n)
+
+# Save Table 3
+write.csv(table3, "Table3_Brain_Expectancy_Associations.csv", row.names = FALSE)
+
+# Create APA-formatted table
+kable3 <- table3 %>%
+  kable(caption = "Table 3. Associations Between Brain Structure and Alcohol Expectancies",
+        col.names = c("Brain Region", "Expectancy Type", "ρ", "p (FDR)", "n"),
+        align = c("l", "l", "c", "c", "c")) %>%
+  kable_styling(bootstrap_options = c("striped", "condensed")) %>%
+  footnote(general = "Note. *p < .05. **p < .01. ***p < .001 (FDR-corrected). Spearman correlations between brain volume change (annualized percentage change from T1 to T3) and expectancies.",
+           general_title = "")
+
+kable3 %>% save_kable("Table3_Brain_Expectancy_Associations.html")
+
+cat("\n✓ Table 3 complete!\n")
+cat("  - Total tests:", nrow(table3), "\n")
+cat("  - Significant before FDR:", sum(brain_expectancy_associations$p_value < 0.05), "\n")
+cat("  - Significant after FDR:", sum(brain_expectancy_associations$p_fdr < 0.05), "\n\n")
+
+# =============================================================================
+# TABLE 4: ADVERSITY TYPE INTERCORRELATIONS
+# =============================================================================
+# Test: Phi coefficient (φ)
+# Variables: Binary adversity × Binary adversity
+# Purpose: Show which adversity types co-occur together
+# Interpretation: Are certain adversities experienced together?
+# Note: Phi coefficient is the correlation for 2×2 tables (ranges 0 to 1)
+# Formula: φ = sqrt(χ² / n)
+
+cat("=== TABLE 4: Individual Adversity Type Intercorrelations ===\n")
+cat("Test: Phi coefficient (binary × binary)\n")
+cat("Shows which adversity types co-occur\n\n")
+
+# Function to calculate phi coefficient
+calculate_phi <- function(var1, var2) {
+  # Create 2x2 contingency table
+  tab <- table(var1, var2)
+  
+  # Only calculate if 2x2 table
+  if(all(dim(tab) == c(2,2))) {
+    # Chi-square test
+    chi_result <- chisq.test(tab, correct = FALSE)
+    
+    # Phi coefficient: sqrt(chi-square / n)
+    phi <- sqrt(chi_result$statistic / sum(tab))
+    
+    return(list(
+      phi = as.numeric(phi),
+      chi_sq = as.numeric(chi_result$statistic),
+      p_value = chi_result$p.value,
+      n = sum(tab)
+    ))
+  } else {
+    return(list(phi = NA, chi_sq = NA, p_value = NA, n = NA))
+  }
+}
+
+adversity_intercorrelations <- data.frame()
+
+# Calculate phi for each pair of adversities
+total_pairs <- (length(individual_adversity_vars) * (length(individual_adversity_vars) - 1)) / 2
+cat("Testing", total_pairs, "adversity pairs...\n")
+
+for(i in 1:(length(individual_adversity_vars)-1)) {
+  for(j in (i+1):length(individual_adversity_vars)) {
+    
+    adv1 <- individual_adversity_vars[i]
+    adv2 <- individual_adversity_vars[j]
+    
+    result <- calculate_phi(association_data[[adv1]], association_data[[adv2]])
+    
+    adversity_intercorrelations <- rbind(adversity_intercorrelations, data.frame(
+      Adversity_1 = clean_adversity_names(adv1),
+      Adversity_2 = clean_adversity_names(adv2),
+      phi = result$phi,
+      chi_sq = result$chi_sq,
+      p_value = result$p_value,
+      n = result$n
+    ))
+  }
+}
+
+# Apply FDR correction
+adversity_intercorrelations$p_fdr <- p.adjust(adversity_intercorrelations$p_value, method = "BH")
+
+# Format Table 4
+table4 <- adversity_intercorrelations %>%
+  mutate(
+    φ = sprintf("%.3f", phi),
+    p = case_when(
+      p_fdr < 0.001 ~ "< .001***",
+      p_fdr < 0.01 ~ sprintf("%.3f**", p_fdr),
+      p_fdr < 0.05 ~ sprintf("%.3f*", p_fdr),
+      TRUE ~ sprintf("%.3f", p_fdr)
+    )
+  ) %>%
+  select(Adversity_1, Adversity_2, φ, p, n)
+
+# Save Table 4
+write.csv(table4, "Table4_Adversity_Intercorrelations.csv", row.names = FALSE)
+
+# Create APA-formatted table
+kable4 <- table4 %>%
+  kable(caption = "Table 4. Co-occurrence of Individual Adversity Types",
+        col.names = c("Adversity Type 1", "Adversity Type 2", "φ", "p (FDR)", "n"),
+        align = c("l", "l", "c", "c", "c")) %>%
+  kable_styling(bootstrap_options = c("striped", "condensed"), font_size = 9) %>%
+  footnote(general = "Note. *p < .05. **p < .01. ***p < .001 (FDR-corrected). Phi coefficients indicate strength of association between adversity co-occurrence patterns (range: 0 to 1).",
+           general_title = "")
+
+kable4 %>% save_kable("Table4_Adversity_Intercorrelations.html")
+
+cat("\n✓ Table 4 complete!\n")
+cat("  - Total pairs tested:", nrow(table4), "\n")
+cat("  - Significant before FDR:", sum(adversity_intercorrelations$p_value < 0.05, na.rm = TRUE), "\n")
+cat("  - Significant after FDR:", sum(adversity_intercorrelations$p_fdr < 0.05, na.rm = TRUE), "\n\n")
+
+# =============================================================================
+# ASSOCIATION TESTING SUMMARY
+# =============================================================================
+# Purpose: Summarize all association tests and report key findings
+
+cat("=== COMPREHENSIVE ASSOCIATION TESTING SUMMARY ===\n\n")
+
+cat("TABLE 1: Categorical Adversity × Outcomes (Spearman)\n")
+cat("  - Tests conducted:", nrow(table1), "\n")
+cat("  - Significant associations:", sum(categorical_associations$p_value < 0.05), "\n\n")
+
+cat("TABLE 2: Individual Adversities × Outcomes (Point-biserial)\n")
+cat("  - Tests conducted:", nrow(table2), "\n")
+cat("  - Significant before FDR:", sum(individual_associations$p_value < 0.05), "\n")
+cat("  - Significant after FDR:", sum(individual_associations$p_fdr < 0.05), "\n\n")
+
+cat("TABLE 3: Brain × Expectancies (Spearman)\n")
+cat("  - Tests conducted:", nrow(table3), "\n")
+cat("  - Significant before FDR:", sum(brain_expectancy_associations$p_value < 0.05), "\n")
+cat("  - Significant after FDR:", sum(brain_expectancy_associations$p_fdr < 0.05), "\n\n")
+
+cat("TABLE 4: Adversity Intercorrelations (Phi)\n")
+cat("  - Pairs tested:", nrow(table4), "\n")
+cat("  - Significant before FDR:", sum(adversity_intercorrelations$p_value < 0.05, na.rm = TRUE), "\n")
+cat("  - Significant after FDR:", sum(adversity_intercorrelations$p_fdr < 0.05, na.rm = TRUE), "\n\n")
+
+cat("FILES SAVED:\n")
+cat("✓ Table1_Categorical_Adversity_Associations.csv/.html\n")
+cat("✓ Table2_Individual_Adversity_Associations.csv/.html\n")
+cat("✓ Table3_Brain_Expectancy_Associations.csv/.html\n")
+cat("✓ Table4_Adversity_Intercorrelations.csv/.html\n\n")
+
+cat("INTERPRETATION GUIDE:\n")
+cat("- Positive correlation: As one variable increases, the other increases\n")
+cat("- Negative correlation: As one variable increases, the other decreases\n")
+cat("- Phi coefficient: Strength of association between two binary variables (0-1)\n")
+cat("- FDR correction: Controls for false discoveries across multiple tests\n\n")
+
+cat("✓ Association testing complete - ready for mediation/moderation!\n")
+
+
+
+
+
+```

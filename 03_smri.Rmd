@@ -1,0 +1,342 @@
+---
+title: "03 - Structural MRI Processing"
+author: "Dhatsayini Rattambige"
+date: "2026-04-01"
+output:
+  html_document: default
+  word_document: default
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+## Overview
+
+This script processes structural MRI (sMRI) data from the ABCD Study. It calculates
+annualised percentage change in grey matter volume (GMV) across 12 bilateral brain
+regions of interest (ROIs) spanning three pathways:
+
+- **Emotional regulation pathway** (cortical): Superior frontal gyrus, rostral middle
+  frontal cortex, IFG (pars opercularis, triangularis, orbitalis), medial OFC,
+  rostral anterior cingulate cortex, insula
+- **Emotional processing pathway** (subcortical): Amygdala, hippocampus
+- **Reward processing pathway** (subcortical): Nucleus accumbens, thalamus
+
+Annualised percentage change = change from T1 (baseline) to T3 (2-year follow-up),
+adjusted for the actual scan interval between timepoints.
+
+Imaging quality control (QC) is applied using ABCD inclusion flags before analysis.
+
+**Prerequisite:** Run `01_bs_setup.Rmd` and `02_covariates.Rmd` first.
+
+## Script order
+
+1. `01_bs_setup.Rmd`
+2. `02_covariates.Rmd`
+3. `03_smri.Rmd` <- YOU ARE HERE
+4. `04_expectancies.Rmd`
+5. `05_analysis.Rmd`
+6. `06_med_mod.Rmd`
+
+---
+
+```{r load-packages}
+library(tidyverse)
+library(readr)
+library(dplyr)
+library(haven)
+```
+
+```{r load-data}
+# -----------------------------------------------------------------------------
+# DATA LOADING
+#
+# Set brain_path to the Brain subfolder of your ABCD Core data directory.
+# Set core_path to the Core data directory (for longitudinal tracking data).
+#
+# Required files:
+#   mri_y_qc_incl.csv      Quality control and inclusion flags
+#   mri_y_adm_info.csv     MRI admin and session info
+#   mri_y_smr_vol_aseg.csv Subcortical volumes (FreeSurfer aseg)
+#   mri_y_smr_vol_dsk.csv  Cortical volumes (FreeSurfer Desikan-Killiany atlas)
+#   abcd_y_lt.csv          Longitudinal tracking (age at each timepoint)
+#
+# ABCD data access: https://nda.nih.gov/abcd
+# -----------------------------------------------------------------------------
+
+brain_path <- "PATH/TO/ABCD/BRAIN"   # <-- update this before running
+core_path  <- "PATH/TO/ABCD/CORE"    # <-- update this before running
+
+cat("Loading brain data files...\n")
+
+qc_data      <- read_csv(file.path(brain_path, "mri_y_qc_incl.csv"))
+admin_data   <- read_csv(file.path(brain_path, "mri_y_adm_info.csv"))
+vol_aseg_data <- read_csv(file.path(brain_path, "mri_y_smr_vol_aseg.csv"))
+vol_dsk_data  <- read_csv(file.path(brain_path, "mri_y_smr_vol_dsk.csv"))
+site_data     <- read_csv(file.path(core_path, "abcd-general/abcd_y_lt.csv"))
+
+cat("QC data:", nrow(qc_data), "rows\n")
+cat("Admin data:", nrow(admin_data), "rows\n")
+cat("Subcortical volumes:", nrow(vol_aseg_data), "rows\n")
+cat("Cortical volumes:", nrow(vol_dsk_data), "rows\n")
+cat("Available timepoints:\n")
+print(table(vol_dsk_data$eventname))
+```
+
+```{r identify-roi}
+cat("=== Identifying ROI Variables ===\n")
+
+# All cortical volume variables (Desikan-Killiany atlas)
+vol_dsk_vars  <- names(vol_dsk_data)[grepl("smri_vol_cdk_", names(vol_dsk_data))]
+
+# All subcortical volume variables (aseg atlas)
+vol_aseg_vars <- names(vol_aseg_data)[grepl("smri_vol_scs_", names(vol_aseg_data))]
+
+# --- EMOTIONAL REGULATION PATHWAY (cortical) ---
+
+# Superior frontal gyrus
+sfg_vars              <- vol_dsk_vars[grepl("sufr", vol_dsk_vars)]
+# Rostral middle frontal cortex
+rmfc_vars             <- vol_dsk_vars[grepl("rrmdfr", vol_dsk_vars)]
+# IFG pars opercularis
+ifg_pars_opercularis  <- vol_dsk_vars[grepl("parsopc", vol_dsk_vars)]
+# IFG pars triangularis
+ifg_pars_triangularis <- vol_dsk_vars[grepl("parstgris", vol_dsk_vars)]
+# IFG pars orbitalis
+ifg_pars_orbitalis    <- vol_dsk_vars[grepl("parsobis", vol_dsk_vars)]
+# Medial orbitofrontal cortex
+mofc_vars             <- vol_dsk_vars[grepl("mobfr", vol_dsk_vars)]
+# Rostral anterior cingulate cortex
+racc_vars             <- vol_dsk_vars[grepl("rracate", vol_dsk_vars)]
+# Insula
+insula_vars           <- vol_dsk_vars[grepl("insula", vol_dsk_vars)]
+
+# --- EMOTIONAL PROCESSING PATHWAY (subcortical) ---
+
+# Amygdala
+amyg_vars  <- vol_aseg_vars[grepl("amygdala", vol_aseg_vars)]
+# Hippocampus
+hipp_vars  <- vol_aseg_vars[grepl("hpus", vol_aseg_vars)]
+
+# --- REWARD PROCESSING PATHWAY (subcortical) ---
+
+# Nucleus accumbens
+nac_vars   <- vol_aseg_vars[grepl("^smri_vol_scs_aa", vol_aseg_vars)]
+# Thalamus
+thal_vars  <- vol_aseg_vars[grepl("^smri_vol_scs_tp", vol_aseg_vars)]
+
+# Collect all ROI variables
+roi_variables <- list(
+  all_volume_vars = c(
+    sfg_vars, rmfc_vars,
+    ifg_pars_opercularis, ifg_pars_triangularis, ifg_pars_orbitalis,
+    mofc_vars, racc_vars, insula_vars,
+    amyg_vars, hipp_vars,
+    nac_vars, thal_vars
+  ),
+  qc_vars = c("imgincl_t1w_include")
+)
+
+roi_variables$all_volume_vars <- roi_variables$all_volume_vars[
+  !sapply(roi_variables$all_volume_vars, is.null)
+]
+
+cat("Total ROI measures identified:", length(roi_variables$all_volume_vars), "\n")
+cat("Expected bilateral regions:", length(roi_variables$all_volume_vars) / 2, "\n")
+```
+
+```{r quality-control}
+cat("=== Applying Imaging Quality Control ===\n")
+
+# The ABCD QC flag imgincl_t1w_include = 1 means the scan passed quality checks.
+# Participants failing QC at either timepoint are excluded from brain analyses.
+
+all_roi_vars <- roi_variables$all_volume_vars
+
+# Baseline QC
+baseline_roi <- vol_dsk_data %>%
+  filter(eventname == "baseline_year_1_arm_1") %>%
+  left_join(
+    vol_aseg_data %>% filter(eventname == "baseline_year_1_arm_1"),
+    by = c("src_subject_id", "eventname")
+  ) %>%
+  left_join(
+    qc_data %>% filter(eventname == "baseline_year_1_arm_1") %>%
+      select(src_subject_id, eventname, imgincl_t1w_include),
+    by = c("src_subject_id", "eventname")
+  )
+
+baseline_qc <- baseline_roi %>%
+  filter(imgincl_t1w_include == 1)
+
+# Follow-up QC (T3 = 2-year follow-up)
+followup_roi <- vol_dsk_data %>%
+  filter(eventname == "2_year_follow_up_y_arm_1") %>%
+  left_join(
+    vol_aseg_data %>% filter(eventname == "2_year_follow_up_y_arm_1"),
+    by = c("src_subject_id", "eventname")
+  ) %>%
+  left_join(
+    qc_data %>% filter(eventname == "2_year_follow_up_y_arm_1") %>%
+      select(src_subject_id, eventname, imgincl_t1w_include),
+    by = c("src_subject_id", "eventname")
+  )
+
+followup_qc <- followup_roi %>%
+  filter(imgincl_t1w_include == 1)
+
+cat("Baseline: n =", nrow(baseline_roi), "before QC,", nrow(baseline_qc), "after QC\n")
+cat("Follow-up: n =", nrow(followup_roi), "before QC,", nrow(followup_qc), "after QC\n")
+```
+
+```{r merge-timepoints}
+cat("=== Merging T1 and T3 Brain Data ===\n")
+
+brain_data_merged <- admin_data %>%
+  select(src_subject_id, eventname) %>%
+  left_join(
+    site_data %>% select(src_subject_id, eventname, interview_age),
+    by = c("src_subject_id", "eventname")
+  ) %>%
+  left_join(
+    qc_data %>% select(src_subject_id, eventname, any_of(roi_variables$qc_vars)),
+    by = c("src_subject_id", "eventname")
+  ) %>%
+  left_join(
+    vol_dsk_data %>% select(src_subject_id, eventname,
+                            any_of(roi_variables$all_volume_vars[grepl("smri_vol_cdk_",
+                                   roi_variables$all_volume_vars)])),
+    by = c("src_subject_id", "eventname")
+  ) %>%
+  left_join(
+    vol_aseg_data %>% select(src_subject_id, eventname,
+                             any_of(roi_variables$all_volume_vars[grepl("smri_vol_scs_",
+                                    roi_variables$all_volume_vars)])),
+    by = c("src_subject_id", "eventname")
+  )
+
+# Separate baseline and follow-up
+baseline_data <- brain_data_merged %>%
+  filter(eventname == "baseline_year_1_arm_1") %>%
+  rename_with(~ paste0(., "_baseline"), .cols = c(any_of(all_roi_vars), "interview_age"))
+
+followup_data <- brain_data_merged %>%
+  filter(eventname == "2_year_follow_up_y_arm_1") %>%
+  rename_with(~ paste0(., "_followup"), .cols = c(any_of(all_roi_vars), "interview_age"))
+
+# Merge so each row = one participant with both timepoints
+brain_data <- baseline_data %>%
+  select(src_subject_id, ends_with("_baseline")) %>%
+  inner_join(
+    followup_data %>% select(src_subject_id, ends_with("_followup")),
+    by = "src_subject_id"
+  )
+
+cat("Longitudinal sample (both timepoints):", nrow(brain_data), "participants\n")
+```
+
+```{r annualised-change}
+cat("=== Calculating Annualised Percentage Change ===\n")
+
+# Scan interval in years (actual time between T1 and T3 scans per participant)
+brain_data <- brain_data %>%
+  mutate(
+    scan_interval_years = (interview_age_followup - interview_age_baseline) / 12
+  )
+
+cat("Mean scan interval:", round(mean(brain_data$scan_interval_years, na.rm = TRUE), 2), "years\n")
+cat("SD:", round(sd(brain_data$scan_interval_years, na.rm = TRUE), 2), "\n")
+cat("Range:", round(min(brain_data$scan_interval_years, na.rm = TRUE), 2), "-",
+    round(max(brain_data$scan_interval_years, na.rm = TRUE), 2), "years\n")
+
+# Function: annualised percentage change
+# Formula: ((followup - baseline) / (baseline * interval)) * 100
+calculate_annualized_pct_change <- function(baseline_val, followup_val, interval) {
+  ((followup_val - baseline_val) / (baseline_val * interval)) * 100
+}
+
+# Apply to all ROI measures
+for (measure in all_roi_vars) {
+  baseline_col  <- paste0(measure, "_baseline")
+  followup_col  <- paste0(measure, "_followup")
+  pct_change_col <- paste0(measure, "_annualized_pct_change")
+
+  if (baseline_col %in% names(brain_data) && followup_col %in% names(brain_data)) {
+    brain_data[[pct_change_col]] <- calculate_annualized_pct_change(
+      brain_data[[baseline_col]],
+      brain_data[[followup_col]],
+      brain_data$scan_interval_years
+    )
+  }
+}
+```
+
+```{r bilateral-averages}
+cat("=== Creating Bilateral Averages ===\n")
+
+# Averages left and right hemisphere values for each region.
+# Bilateral average = (left + right) / 2
+create_bilateral_average <- function(data, measure_prefix,
+                                     suffix = "_annualized_pct_change") {
+  if (grepl("^smri_vol_scs_aa", measure_prefix)) {
+    l_col   <- paste0("smri_vol_scs_aal", suffix)
+    r_col   <- paste0("smri_vol_scs_aar", suffix)
+    avg_col <- paste0("smri_vol_scs_aabilateral", suffix)
+  } else if (grepl("^smri_vol_scs_tp", measure_prefix)) {
+    l_col   <- paste0("smri_vol_scs_tplh", suffix)
+    r_col   <- paste0("smri_vol_scs_tprh", suffix)
+    avg_col <- paste0("smri_vol_scs_tpbilateral", suffix)
+  } else {
+    l_col   <- paste0(measure_prefix, "lh", suffix)
+    r_col   <- paste0(measure_prefix, "rh", suffix)
+    avg_col <- paste0(measure_prefix, "bilateral", suffix)
+  }
+
+  if (l_col %in% names(data) && r_col %in% names(data)) {
+    data[[avg_col]] <- (data[[l_col]] + data[[r_col]]) / 2
+  }
+  return(data)
+}
+
+cortical_prefixes    <- c("smri_vol_cdk_sufr", "smri_vol_cdk_rrmdfr",
+                          "smri_vol_cdk_parsopc", "smri_vol_cdk_parstgris",
+                          "smri_vol_cdk_parsobis", "smri_vol_cdk_mobfr",
+                          "smri_vol_cdk_rracate", "smri_vol_cdk_insula")
+
+subcortical_prefixes <- c("smri_vol_scs_amygdala", "smri_vol_scs_hpus",
+                          "smri_vol_scs_aa", "smri_vol_scs_tp")
+
+for (prefix in c(cortical_prefixes, subcortical_prefixes)) {
+  brain_data <- create_bilateral_average(brain_data, prefix)
+}
+
+bilateral_cols <- names(brain_data)[grepl("bilateral_annualized_pct_change",
+                                          names(brain_data))]
+cat("Bilateral annualised change columns created:", length(bilateral_cols), "\n")
+print(bilateral_cols)
+```
+
+```{r sample-size-summary}
+cat("=== Sample Size Summary ===\n")
+
+cat("Baseline (before QC):", nrow(baseline_roi), "\n")
+cat("Baseline (after QC): ", nrow(baseline_qc), "\n")
+cat("Follow-up (before QC):", nrow(followup_roi), "\n")
+cat("Follow-up (after QC): ", nrow(followup_qc), "\n")
+cat("Final longitudinal sample:", nrow(brain_data), "\n")
+cat("Longitudinal retention from baseline:",
+    round(nrow(brain_data) / nrow(baseline_roi) * 100, 1), "%\n")
+```
+
+```{r save-output}
+final_brain_data <- brain_data %>%
+  select(src_subject_id,
+         contains("interview_age"),
+         scan_interval_years,
+         contains("bilateral_annualized_pct_change"))
+
+write_csv(final_brain_data, "abcd_brain_roi_annualized_processed.csv")
+cat("Saved: abcd_brain_roi_annualized_processed.csv\n")
+cat("Proceed to 04_expectancies.Rmd\n")
+```
