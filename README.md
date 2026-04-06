@@ -111,7 +111,7 @@ For questions about this code, please contact:
 
 **Dhatsayini Rattambige**
 Institute of Child Protection Studies, Australian Catholic University
-[Your email address]
+dhatsayini.rattambige@acu.edu.au
 
 ---
 
